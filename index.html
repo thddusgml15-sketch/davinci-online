@@ -569,20 +569,18 @@ function makeGame(players) {
   players.forEach(p => names[p.id] = p.name);
   const deck = shuffle(allTiles());
   const per = players.length === 4 ? 3 : 4;
-  const hands = {}, pending = {};
+  const hands = {};
   order.forEach(pid => {
     const got = deck.splice(deck.length - per, per);
-    hands[pid] = sortHand(got.filter(id => !isJoker(id)));
-    const jokers = got.filter(isJoker);
-    if (jokers.length) pending[pid] = jokers;
+    // 숫자 패는 정렬, 조커는 일단 맨 뒤 → "패 정리" 단계에서 각자 위치를 옮겨요
+    hands[pid] = sortHand(got.filter(id => !isJoker(id))).concat(got.filter(isJoker));
   });
-  const g = {
-    order, names, deck, hands, pending,
-    revealed: {}, out: {},
+  // 모든 사람이 똑같이 "패 정리(setup)" 단계를 거치고, 모두 준비 완료(ready)하면 시작
+  return {
+    order, names, deck, hands,
+    revealed: {}, out: {}, ready: {},
     turn: order[0], phase: "setup", startedAt: Date.now(),
   };
-  if (setupDone(g)) startPhase(g);
-  return g;
 }
 
 // Firebase는 빈 배열/객체를 저장하지 않으므로 읽을 때 채워 넣기
@@ -592,7 +590,14 @@ function normalize(g) {
   g.order.forEach(p => { g.hands[p] = g.hands[p] || []; });
   g.revealed = g.revealed || {};
   g.out = g.out || {};
-  g.pending = g.pending || {};
+  g.ready = g.ready || {};
+  // 예전 형식 데이터 호환: pending(조커 대기) → 패 맨 뒤로, placeJoker 단계 → 추측 단계
+  if (g.pending) {
+    Object.entries(g.pending).forEach(([p, a]) => { if (g.hands[p] && a) g.hands[p].push(...a); });
+    delete g.pending;
+  }
+  if (g.phase === "placeJoker") g.phase = "guess";
+  delete g.drawnPos;
   delete g.log;                    // 기록은 저장하지 않음 (예전 데이터에 남아 있으면 지움)
   g.names = g.names || {};
   g.outOrder = g.outOrder || [];   // 탈락한 순서 (순위 계산용)
@@ -602,13 +607,12 @@ function normalize(g) {
 }
 const nm = (g, pid) => g.names[pid] || "?";
 const alive = (g) => g.order.filter(p => !g.out[p]);
-const setupDone = (g) => Object.values(g.pending).every(a => !a || a.length === 0);
+const setupDone = (g) => alive(g).every(p => g.ready[p]);
 
 function startPhase(g) {
   if (g.out[g.turn]) g.turn = alive(g)[0];
   g.phase = g.deck.length ? "draw" : "guess";
   g.drawn = null;
-  g.drawnPos = null;
 }
 function nextTurn(g) {
   const n = g.order.length;
@@ -621,8 +625,7 @@ function nextTurn(g) {
 }
 function checkOut(g, pid) {
   const hand = g.hands[pid] || [];
-  const pend = g.pending[pid] || [];
-  if (!g.out[pid] && hand.length && !pend.length && hand.every(id => g.revealed[id])) {
+  if (!g.out[pid] && hand.length && hand.every(id => g.revealed[id])) {
     g.out[pid] = true;
     g.outOrder.push(pid);
   }
@@ -630,25 +633,23 @@ function checkOut(g, pid) {
 function checkWinner(g) {
   const a = alive(g);
   if (a.length <= 1) {
-    insertDrawn(g, false);   // 들고 있던 뽑은 패는 손에 넣어 마지막에 함께 보여 줌
+    insertDrawn(g);   // 들고 있던 뽑은 패는 손에 넣어 마지막에 함께 보여 줌
     g.phase = "over";
     g.winner = a[0] || null;
     return true;
   }
   return false;
 }
-// 이번 차례에 뽑은 패를 내 패에 넣기
-function insertDrawn(g, reveal) {
+// 이번 차례에 뽑은 패를 내 패에 넣기 (숫자는 자동 정렬, 조커는 고른 자리 / 없으면 맨 뒤)
+function insertDrawn(g, jokerPos = null) {
   if (!g.drawn) return;
   const hand = g.hands[g.turn];
   const id = g.drawn;
   const pos = isJoker(id)
-    ? Math.min(g.drawnPos ?? hand.length, hand.length)
+    ? Math.max(0, Math.min(jokerPos ?? hand.length, hand.length))
     : insertPos(hand, id);
   hand.splice(pos, 0, id);
-  if (reveal) g.revealed[id] = true;
   g.drawn = null;
-  g.drawnPos = null;
 }
 // 게임 도중 나간 사람 처리
 function removeFromGame(g, pid) {
@@ -656,8 +657,12 @@ function removeFromGame(g, pid) {
   g.out[pid] = true;
   g.outOrder.push(pid);
   g.left[pid] = true;
-  delete g.pending[pid];
-  if (g.turn === pid && g.drawn) { g.deck.push(g.drawn); g.drawn = null; g.drawnPos = null; }
+  if (g.turn === pid && g.drawn) {
+    // 들고 있던 뽑은 패는 더미의 아무 곳에 섞어 돌려놓기
+    delete g.revealed[g.drawn];
+    g.deck.splice(randInt(g.deck.length + 1), 0, g.drawn);
+    g.drawn = null;
+  }
   if (checkWinner(g)) return;
   if (g.phase === "setup") { if (setupDone(g)) startPhase(g); }
   else if (g.turn === pid) nextTurn(g);
@@ -690,27 +695,32 @@ async function act(fn) {
 }
 const myTurn = (g) => g.turn === myId && !g.out[myId];
 
-const actPlaceSetupJoker = (index) => act(g => {
-  const pend = g.pending[myId] || [];
-  if (g.phase !== "setup" || !pend.length) return false;
-  const id = pend.shift();
-  g.pending[myId] = pend;
-  g.hands[myId].splice(Math.min(index, g.hands[myId].length), 0, id);
+// 게임 시작 "패 정리" 완료: 내가 정한 순서(조커 위치 포함)를 한 번에 저장
+const actReady = (order) => act(g => {
+  if (g.phase !== "setup" || !g.order.includes(myId) || g.out[myId] || g.ready[myId]) return false;
+  const hand = g.hands[myId] || [];
+  const same = order.length === hand.length && new Set(order).size === order.length && order.every(id => hand.includes(id));
+  const nums = order.filter(id => !isJoker(id));
+  if (!same || sortHand(nums).join() !== nums.join()) return "패 순서가 올바르지 않아요";
+  g.hands[myId] = order;
+  g.ready[myId] = true;
   if (setupDone(g)) startPhase(g);
 });
 
+// 뽑은 패는 바로 패에 넣지 않고 따로 들고 있어요 (숫자든 조커든 똑같이 추측 단계로)
 const actDraw = () => act(g => {
   if (!myTurn(g) || g.phase !== "draw" || !g.deck.length) return false;
-  const id = g.deck.pop();
-  g.drawn = id;
-  g.drawnPos = null;
-  g.phase = isJoker(id) ? "placeJoker" : "guess";
+  g.drawn = g.deck.pop();
+  g.phase = "guess";
 });
 
-const actPlaceDrawnJoker = (index) => act(g => {
-  if (!myTurn(g) || g.phase !== "placeJoker") return false;
-  g.drawnPos = index;
-  g.phase = "guess";
+// 뽑은 패를 패에 넣기 ("arrange" = 모두에게 "타일을 정리하는 중"으로 보이는 공통 단계)
+const actArrange = (jokerPos) => act(g => {
+  if (!myTurn(g) || g.phase !== "arrange" || !g.drawn) return false;
+  insertDrawn(g, jokerPos);
+  checkOut(g, myId);
+  if (checkWinner(g)) return;
+  nextTurn(g);
 });
 
 const actGuess = (target, tileId, value) => act(g => {
@@ -729,11 +739,11 @@ const actGuess = (target, tileId, value) => act(g => {
     checkOut(g, target);
     if (checkWinner(g)) return;
     g.phase = "decide";
+  } else if (g.drawn) {
+    g.revealed[g.drawn] = true;   // 뽑은 패는 공개된 채로 패에 들어가요 → 정리 단계에서 넣기
+    g.phase = "arrange";
   } else {
-    insertDrawn(g, true);   // 뽑은 패를 공개한 채 넣기 (더미가 없어 뽑은 패가 없으면 아무 일 없음)
-    checkOut(g, myId);
-    if (checkWinner(g)) return;
-    nextTurn(g);
+    nextTurn(g);                  // 더미가 없어 뽑은 패가 없으면 바로 다음 차례
   }
 });
 
@@ -744,8 +754,8 @@ const actContinue = () => act(g => {
 
 const actStop = () => act(g => {
   if (!myTurn(g) || g.phase !== "decide") return false;
-  insertDrawn(g, false);
-  nextTurn(g);
+  if (g.drawn) g.phase = "arrange";
+  else nextTurn(g);
 });
 
 // 순위: 우승자 → (남은 사람) → 늦게 탈락한 사람 순
@@ -945,7 +955,7 @@ async function enterRoom(code) {
       resetToHome();
       return;
     }
-    if (room.status !== prevStatus) { ui.sel = null; ui.val = null; window.scrollTo(0, 0); }
+    if (room.status !== prevStatus) { resetUi(); window.scrollTo(0, 0); }
     render();
   });
 }
@@ -1089,7 +1099,7 @@ function resetToHome() {
   if (unsubRoom) { unsubRoom(); unsubRoom = null; }
   roomCode = null;
   room = null;
-  ui.sel = null; ui.val = null;
+  resetUi();
   store.del("roomCode");
   $("codeInput").value = "";
   show("home");
@@ -1098,7 +1108,41 @@ function resetToHome() {
 // =====================================================================
 //  게임 화면 그리기
 // =====================================================================
-const ui = { sel: null, val: null };   // sel: { pid, id } 고른 상대 패, val: 고른 숫자
+// sel: { pid, id } 고른 상대 패, val: 고른 숫자
+// setup: 패 정리 중인 내 패 순서(내 기기에만 있음), pick: 옮기려고 고른 조커
+// dpos: 뽑은 조커를 넣을 자리(내 기기에만 있음) — 완료를 누를 때 한 번만 저장
+const ui = { sel: null, val: null, setup: null, setupKey: null, pick: null, dpos: null, dKey: null };
+function resetUi() {
+  Object.assign(ui, { sel: null, val: null, setup: null, setupKey: null, pick: null, dpos: null, dKey: null });
+}
+// 패 정리 단계의 내 패 순서 (저장된 패와 구성이 달라지면 다시 시작)
+function setupOrder(g) {
+  const hand = g.hands[myId] || [];
+  const s = ui.setup;
+  if (ui.setupKey !== g.startedAt || !s || s.length !== hand.length || !s.every(id => hand.includes(id))) {
+    ui.setup = hand.slice();
+    ui.setupKey = g.startedAt;
+    ui.pick = null;
+  }
+  return ui.setup;
+}
+function moveJoker(i) {
+  const order = ui.setup;
+  const j = order ? order.indexOf(ui.pick) : -1;
+  if (j < 0) { ui.pick = null; renderGame(); return; }
+  order.splice(j, 1);
+  order.splice(i > j ? i - 1 : i, 0, ui.pick);
+  ui.pick = null;
+  renderGame();
+}
+// 정리 단계에서 뽑은 패가 들어갈 자리 (숫자: 자동, 조커: 내가 고른 자리, 기본은 맨 뒤)
+function drawnPos(g) {
+  const hand = g.hands[g.turn] || [];
+  if (!isJoker(g.drawn)) return insertPos(hand, g.drawn);
+  const key = g.startedAt + "|" + g.drawn;
+  if (ui.dKey !== key || ui.dpos === null) { ui.dKey = key; ui.dpos = hand.length; }
+  return Math.min(ui.dpos, hand.length);
+}
 
 // ----- 애니메이션 상태 -----
 // 화면을 다시 그려도 애니메이션이 처음부터 다시 시작되지 않도록, 시작 시각을 기억해 두고
@@ -1113,8 +1157,9 @@ function fxFor(id) {
   return { cls: f.cls, delay: -passed };
 }
 function updateAnim(g) {
-  const openNow = new Set(Object.keys(g.revealed));
-  if (g.phase === "over") g.order.forEach(p => g.hands[p].forEach(id => openNow.add(id)));
+  // 패에 들어가 있는 것만 셈 → 틀려서 공개된 뽑은 패는 정리가 끝나 패에 들어갈 때 뒤집혀요
+  const openNow = new Set();
+  g.order.forEach(p => g.hands[p].forEach(id => { if (g.revealed[id] || g.phase === "over") openNow.add(id); }));
   const lg = g.lastGuess || null;
   if (anim.gameId !== g.startedAt) {
     // 처음 그리거나 새 판 → 애니메이션 없이 상태만 기억
@@ -1123,7 +1168,7 @@ function updateAnim(g) {
     anim.open = openNow;
     anim.guessAt = lg ? lg.at : null;
     anim.fx.clear();
-    ui.sel = null; ui.val = null;
+    resetUi();
     if (isRestart) window.scrollTo(0, 0);
     return;
   }
@@ -1207,9 +1252,9 @@ function renderGame() {
     banner.append(el("div", "turn-name", g.winner === myId ? "승리했습니다" : `${nm(g, g.winner)}님 승리`));
     banner.append(el("div", "turn-sub", "게임 끝"));
   } else if (g.phase === "setup") {
-    banner.append(el("div", "turn-name", "조커 위치 선택 중"));
-    const who = Object.entries(g.pending).filter(([, a]) => a && a.length).map(([p]) => nm(g, p));
-    banner.append(el("div", "turn-sub", who.join(", ") + "님이 고르고 있어요"));
+    const a = alive(g);
+    banner.append(el("div", "turn-name", "패 정리"));
+    banner.append(el("div", "turn-sub", `준비 완료 ${a.filter(p => g.ready[p]).length} / ${a.length}`));
   } else {
     banner.classList.toggle("mine", mine);
     banner.append(el("div", "turn-name", mine ? "내 차례" : `${nm(g, g.turn)}님 차례`));
@@ -1249,9 +1294,17 @@ function renderGame() {
     else if (!online) tagBox.append(el("span", "tag warn", "연결 끊김"));
     if (g.winner === pid) tagBox.append(el("span", "tag", "승리"));
     else if (g.out[pid] && !gone) tagBox.append(el("span", "tag out", "탈락"));
+    else if (g.phase === "setup") tagBox.append(el("span", "tag", g.ready[pid] ? "준비 완료" : "정리 중"));
     else if (!g.out[pid]) tagBox.append(el("span", "tag", `숨긴 패 ${hidden}장`));
     head.append(tagBox);
     card.append(head);
+
+    // 패 정리 중인 사람의 패는 가려요 (정리 전/후 순서를 비교해 조커를 알아챌 수 없게)
+    if (g.phase === "setup" && !g.ready[pid] && !g.out[pid]) {
+      card.append(el("p", "panel-text", `${nm(g, pid)}님이 타일을 정리하는 중…`));
+      opps.append(card);
+      return;
+    }
 
     const tiles = el("div", "tiles");
     const canPick = mine && g.phase === "guess" && !g.out[pid] && !busy;
@@ -1278,42 +1331,59 @@ function renderGame() {
   const myHand = $("myHand");
   myHand.innerHTML = "";
   const hand = g.hands[myId] || [];
-  const placingSetup = g.phase === "setup" && (g.pending[myId] || []).length > 0;
-  const placingDrawn = mine && g.phase === "placeJoker";
-  const placing = (placingSetup || placingDrawn) && !busy;
-  const insBtn = (i) => {
+  const insBtn = (i, onClick) => {
     const b = el("button", "ins", "＋");
     b.type = "button";
+    b.disabled = busy;
     b.setAttribute("aria-label", `${i + 1}번째 자리에 넣기`);
-    b.addEventListener("click", () => placingSetup ? actPlaceSetupJoker(i) : actPlaceDrawnJoker(i));
+    b.addEventListener("click", onClick);
     return b;
   };
-  hand.forEach((id, i) => {
-    if (placing) myHand.append(insBtn(i));
-    myHand.append(wrapIdx(tileEl(id, { face: true, open: !!g.revealed[id] }), i));
-  });
-  if (placing) myHand.append(insBtn(hand.length));
-  if (!hand.length && !placing) myHand.append(el("span", "idx", "아직 패가 없어요"));
+  const setupMode = g.phase === "setup" && inGame && !imOut && !g.ready[myId];
+  const arrangeMode = mine && g.phase === "arrange" && !!g.drawn;
+
+  if (setupMode) {
+    // 패 정리: 조커를 눌러 고른 뒤 ＋ 자리를 누르면 옮겨져요 (준비 완료 전까지는 내 기기에만)
+    const order = setupOrder(g);
+    order.forEach((id, i) => {
+      if (ui.pick) myHand.append(insBtn(i, () => moveJoker(i)));
+      const j = isJoker(id);
+      myHand.append(wrapIdx(tileEl(id, {
+        face: true,
+        selectable: j && ui.pick !== id, selected: ui.pick === id,
+        onClick: j && !busy ? () => { ui.pick = ui.pick === id ? null : id; renderGame(); } : null,
+      }), i));
+    });
+    if (ui.pick) myHand.append(insBtn(order.length, () => moveJoker(order.length)));
+  } else if (arrangeMode) {
+    // 뽑은 패 넣기: 숫자는 자동 자리, 조커는 ＋로 자리 고르기
+    const pos = drawnPos(g);
+    const joker = isJoker(g.drawn);
+    let n = 0;
+    for (let i = 0; i <= hand.length; i++) {
+      if (i === pos) myHand.append(wrapIdx(tileEl(g.drawn, { face: true, open: !!g.revealed[g.drawn], drawn: true }), n++));
+      else if (joker) myHand.append(insBtn(i, () => { ui.dpos = i; renderGame(); }));
+      if (i < hand.length) myHand.append(wrapIdx(tileEl(hand[i], { face: true, open: !!g.revealed[hand[i]] }), n++));
+    }
+  } else {
+    hand.forEach((id, i) => myHand.append(wrapIdx(tileEl(id, { face: true, open: !!g.revealed[id] }), i)));
+    if (!hand.length) myHand.append(el("span", "idx", "아직 패가 없어요"));
+  }
 
   const st = $("myStatus");
   st.hidden = !(imOut || !inGame);
   st.textContent = !inGame ? "관전" : (g.winner === myId ? "승리" : "탈락 · 관전 중");
 
-  // 뽑은 패 (나만 앞면)
+  // 뽑은 타일 (내 화면에만 앞면, 아직 패에 넣지 않은 상태)
   const dBox = $("myDrawn");
   dBox.innerHTML = "";
-  const pendingJoker = placingSetup ? g.pending[myId][0] : null;
-  if ((mine && g.drawn) || pendingJoker) {
+  if (mine && g.drawn && (g.phase === "guess" || g.phase === "decide")) {
     const box = el("div", "drawn-box");
-    const id = pendingJoker || g.drawn;
-    box.append(tileEl(id, { face: true, drawn: true }));
-    let txt = pendingJoker ? "처음 받은 조커 — 넣을 자리(＋)를 골라 주세요"
-      : g.phase === "placeJoker" ? "뽑은 조커 — 넣을 자리(＋)를 골라 주세요"
-      : isJoker(id) ? `뽑은 조커 (${(g.drawnPos ?? hand.length) + 1}번째 자리에 들어가요)`
-      : "이번에 뽑은 패 (아직 다른 사람에게는 안 보여요)";
-    box.append(el("span", "", txt));
+    box.append(tileEl(g.drawn, { face: true, drawn: true }));
+    box.append(el("span", "", "뽑은 타일 — 추측에 실패하거나 멈추면 패에 넣어요 (다른 사람에게는 안 보여요)"));
     dBox.append(box);
-  }}
+  }
+}
 
 function renderResult(g, isOnline) {
   const box = $("resultCard");
@@ -1398,20 +1468,26 @@ function renderActionPanel(g, mine, imOut, inGame) {
   if (imOut) { title("탈락했습니다"); text("끝날 때까지 관전할 수 있어요"); return; }
 
   if (g.phase === "setup") {
-    if ((g.pending[myId] || []).length) {
-      title("조커를 받았어요!");
-      text("아래 내 패에서 조커를 넣을 자리(＋)를 눌러 주세요");
+    if (!g.ready[myId]) {
+      const hasJoker = (g.hands[myId] || []).some(isJoker);
+      title("패 정리");
+      text(hasJoker
+        ? (ui.pick ? "조커를 넣을 자리(＋)를 눌러 주세요" : "조커를 누른 뒤 넣을 자리(＋)를 눌러 옮길 수 있어요. 다 되면 준비 완료를 눌러 주세요")
+        : "내 패를 확인하고 준비 완료를 눌러 주세요");
+      p.append(btn("준비 완료", "btn-primary", () => actReady(setupOrder(g).slice())));
     } else {
-      title("잠깐만요");
-      text("다른 사람이 조커 위치를 고르는 중이에요");
+      title("준비 완료!");
+      alive(g).filter(pid => !g.ready[pid]).forEach(pid => text(`${nm(g, pid)}님이 타일을 정리하는 중…`));
     }
     return;
   }
 
   if (!mine) {
     title(`${nm(g, g.turn)}님 차례`);
-    const doing = { draw: "패를 뽑는 중", placeJoker: "조커 위치를 고르는 중", guess: "추측하는 중", decide: "계속할지 고르는 중" }[g.phase] || "";
-    text(doing + "...");
+    // 뽑은 타일 종류와 상관없이 정리 단계는 모두 같은 문구
+    text(g.phase === "arrange"
+      ? `${nm(g, g.turn)}님이 타일을 정리하는 중…`
+      : ({ draw: "타일을 뽑는 중", guess: "추측하는 중", decide: "계속할지 고르는 중" }[g.phase] || "") + "...");
     p.append(btn("내 차례를 기다리는 중", "btn-secondary", () => {}, true));
     return;
   }
@@ -1422,9 +1498,13 @@ function renderActionPanel(g, mine, imOut, inGame) {
     p.append(btn("더미에서 뽑기", "btn-primary", actDraw));
     return;
   }
-  if (g.phase === "placeJoker") {
-    title("조커를 뽑았어요!");
-    text("아래 내 패에서 넣을 자리(＋)를 골라 주세요");
+  if (g.phase === "arrange") {
+    const joker = isJoker(g.drawn);
+    title("뽑은 타일을 패에 넣어요");
+    text(joker ? "아래 내 패에서 조커를 넣을 자리(＋)를 고른 뒤 완료를 눌러 주세요"
+               : "숫자 타일은 알맞은 자리에 자동으로 들어가요");
+    if (g.revealed[g.drawn]) text("추측이 틀려서 이 타일은 공개된 채로 들어가요");
+    p.append(btn("패에 넣기 완료", "btn-primary", () => actArrange(drawnPos(g))));
     return;
   }
   if (g.phase === "decide") {
